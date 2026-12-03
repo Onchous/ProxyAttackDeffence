@@ -1,13 +1,7 @@
 {
   "version": 1,
   "services": {
-    "service_one": [
-      {
-        "id": "example-path-traversal",
-        "pattern": "../",
-        "enabled": true
-      }
-    ],
+    "service_one": [],
     "service_two": []
   }
 }
