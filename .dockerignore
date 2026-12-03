@@ -1,0 +1,17 @@
+.git
+.env
+**/__pycache__/
+**/*.py[cod]
+
+proxy/config/config.json
+proxy/config/rules.json
+proxy/config/.rules-*.json
+proxy/config/certificates/*
+
+proxy/filter_modules/*
+!proxy/filter_modules/template.py
+!proxy/filter_modules/example_functions.py
+
+proxy/log.txt
+nginx/nginx.conf
+db/data/
