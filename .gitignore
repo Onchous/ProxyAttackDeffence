@@ -4,7 +4,11 @@ proxy/filter_modules/*
 !proxy/filter_modules/template.py
 !proxy/filter_modules/example_functions.py
 proxy/config/certificates/*
-!proxy/config/certificates/example.pem
+proxy/config/.rules-*.json
+proxy/config/config.json
+proxy/config/rules.json
+docker-compose.override.yml
+nginx/nginx.conf
 proxy/log.txt
 db/data
 

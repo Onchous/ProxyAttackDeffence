@@ -1,0 +1,43 @@
+{
+  "services": [
+    {
+      "name": "service_one",
+      "target_ip": "service-one",
+      "target_port": 5001,
+      "listen_port": 5001,
+      "listen_ip": "0.0.0.0",
+      "http": true
+    },
+    {
+      "name": "service_two",
+      "target_ip": "service-two",
+      "target_port": 5010,
+      "listen_port": 5010,
+      "listen_ip": "0.0.0.0",
+      "http": true
+    }
+  ],
+  "global_config": {
+    "keyword": "CTF_PROXY_BLOCKED",
+    "verbose": false,
+    "nginx": {
+      "connect_timeout": 5,
+      "max_fails": 1,
+      "fail_timeout": 20,
+      "fail_open": false
+    },
+    "dos": {
+      "enabled": false,
+      "duration": 60,
+      "interval": 2
+    },
+    "ui": {
+      "listen_host": "0.0.0.0",
+      "listen_port": 10005,
+      "username": "admin",
+      "password": "CHANGE_ME_TO_A_LONG_RANDOM_PASSWORD"
+    },
+    "max_stored_messages": 10,
+    "max_message_size": 65535
+  }
+}

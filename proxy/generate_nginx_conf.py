@@ -1,31 +1,24 @@
 import json
 
-CFG_PATH="config/config.json"
-NGINX_CONF_PATH="/nginx.conf"
 
-with open(CFG_PATH) as f:
-    cfg = json.load(f)
+CFG_PATH = "config/config.json"
+NGINX_CONF_PATH = "/nginx.conf"
 
-services = cfg["services"]
-fail_timeout = cfg["global_config"]["nginx"].get("fail_timeout", 5)
-max_fails = cfg["global_config"]["nginx"].get("max_fails", 5)
-connect_timeout = cfg["global_config"]["nginx"].get("connect_timeout", 5)
+NGINX_CONFIG = """worker_processes auto;
 
-nginx_conf = '''worker_processes auto;
-
-events {{ 
-    worker_connections 1024; 
+events {{
+    worker_connections 1024;
 }}
 
 stream {{
-    {}
+{}
 }}
-'''
+"""
 
-template = """
+SERVICE_CONFIG = """
     upstream {service_name} {{
         server proxy:{listen_port} fail_timeout={fail_timeout}s max_fails={max_fails};
-        server {target_ip}:{target_port} backup;
+{backup_server}
     }}
     server {{
         proxy_connect_timeout {connect_timeout}s;
@@ -35,17 +28,38 @@ template = """
     }}
 """
 
-config = ""
 
-for service in services:
-    config += template.format(service_name = service["name"] + "_upstream",
-                             target_ip = service["target_ip"],
-                             target_port = service["target_port"],
-                             listen_port = service["listen_port"],
-                             connect_timeout = connect_timeout,
-                             max_fails = max_fails,
-                             fail_timeout = fail_timeout
-                             )
-    
-with open(NGINX_CONF_PATH, "w") as f:
-    f.write(nginx_conf.format(config))
+def render_nginx_config(config):
+    nginx = config["global_config"]["nginx"]
+    fail_timeout = nginx.get("fail_timeout", 5)
+    max_fails = nginx.get("max_fails", 5)
+    connect_timeout = nginx.get("connect_timeout", 5)
+    fail_open = nginx.get("fail_open", True)
+
+    services_config = ""
+    for service in config["services"]:
+        backup_server = ""
+        if fail_open:
+            backup_server = "        server {}:{} backup;".format(
+                service["target_ip"], service["target_port"]
+            )
+        services_config += SERVICE_CONFIG.format(
+            service_name=service["name"] + "_upstream",
+            listen_port=service["listen_port"],
+            connect_timeout=connect_timeout,
+            max_fails=max_fails,
+            fail_timeout=fail_timeout,
+            backup_server=backup_server,
+        )
+    return NGINX_CONFIG.format(services_config)
+
+
+def main():
+    with open(CFG_PATH, encoding="utf-8") as file:
+        config = json.load(file)
+    with open(NGINX_CONF_PATH, "w", encoding="utf-8") as file:
+        file.write(render_nginx_config(config))
+
+
+if __name__ == "__main__":
+    main()

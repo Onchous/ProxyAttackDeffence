@@ -1,193 +1,632 @@
-# ctf_proxy - An Intrusion Prevention System for Attack-Defense CTFs
+# ProxyAttackDeffence
 
-**ctf_proxy** creates a proxy process for each configured service, with the possibility to block malicious attacks by means of custom Python filters.
+`ProxyAttackDeffence` — контейнерный IPS/firewall для разрешённых Attack-Defense
+CTF. Он принимает трафик игровых сервисов через NGINX, передаёт его в
+`ctf_proxy`, применяет правила конкретного сервиса и только после этого
+соединяется с настоящим контейнером сервиса.
 
-This tool is purposely made for *Attack/Defense* CTF competitions. 
+Проект основан на [ByteLeMani/ctf_proxy](https://github.com/ByteLeMani/ctf_proxy)
+и сохраняет его возможности: HTTP/TCP-фильтры на Python, состояние предыдущих
+сообщений соединения, TLS, IPv6, hot reload модулей и NGINX failover. В этой
+версии добавлены:
 
-## Features
-- Dropping or modifying TCP and HTTP messages through simple Python filters
-- Access to the previously exchanged messages over the same TCP connection for stateful filtering
-- A configurable keyword gets sent as response to attacks to easily highlight and analyze them in PCAP files
-- HTTP parsing inside filters for easy access to headers and parameters
-- Filters are automatically reloaded on the fly when modified
-- Log by printing to stdout inside filters
-- Support for SSL/TLS services by providing certificates and keys
-- Support for IPv6
-- Easy Docker configuration
-- Proxy *failover* mechanism using NGINX
-- **DoS**: maintain attackers' sockets alive by periodically sending bytes to massively slow down their scripts if they don't expect it
+- web-панель управления правилами на обязательном порту `10005`;
+- Basic Auth с логином и паролем из локального `config.json`;
+- отдельные правила для каждого сервиса;
+- немедленное включение, выключение и удаление правил без перезапуска;
+- поиск литеральной строки во всём входящем HTTP-сообщении: URL, headers,
+  cookies и body;
+- регистронезависимое сравнение и до четырёх проходов URL-decoding;
+- корректный HTTP-ответ `404 Error` при блокировке;
+- статус маршрута `backend -> proxy -> nginx` в UI;
+- health endpoint и JSON API состояния.
 
-## Architecture
-![architecture](https://github.com/ByteLeMani/ctf_proxy/assets/93737876/98537110-24c3-4e18-a4c9-f3b410d1245f)
-This architecture implements a failover mechanism through the usage of NGINX: 
-- ***ctf_proxy* is up and running**: all traffic will flow through it, filtering every attack coming in the way
-- ***ctf_proxy* is down**: the proxy will be bypassed to ensure maximum service availability throughout the competition.
+> Используйте проект только для инфраструктуры и соревнований, на которые у вас
+> есть разрешение. Панель содержит защитные правила и не должна быть доступна
+> всему Интернету.
 
-## Configuration
-You can configure each service to be proxied using `proxy/config/config.json`.
+## Архитектура
+
+```text
+игроки / checker
+       |
+       | VULNBOX_IP:SERVICE_PORT
+       v
+NGINX (единственный владелец host-порта)
+       |
+       v
+ctf_proxy : SERVICE_PORT
+       |
+       | Docker network ctf_network
+       v
+контейнер игрового сервиса : TARGET_PORT
+
+оператор -> http://VULNBOX_IP:10005 -> rules-ui
+```
+
+Критическое условие: игровой контейнер **не публикует** свой порт через
+`ports:`. Иначе запрос к `VULNBOX_IP:SERVICE_PORT` сможет попасть прямо в
+приложение, минуя firewall. На host-порту игрового сервиса слушает только
+контейнер NGINX из этого проекта.
+
+## Что и где хранится
+
+```text
+docker-compose.yml                  proxy, nginx и rules-ui
+proxy/config/config.example.json    безопасный пример конфигурации
+proxy/config/config.json            локальная конфигурация и UI credentials; не в Git
+proxy/config/rules.example.json     пример набора правил
+proxy/config/rules.json             активные правила; не в Git
+proxy/config/certificates/          сертификаты TLS; секретные файлы не в Git
+proxy/filter_modules/               генерируемые Python-фильтры сервисов
+proxy/rules_ui.py                   web-панель и API
+proxy/log.txt                       счётчики и локальный runtime log; не в Git
+nginx/nginx.conf.example            безопасный начальный шаблон NGINX
+nginx/nginx.conf                    генерируется при старте proxy; не в Git
+```
+
+`config.json`, `rules.json`, `.env`, сертификаты, runtime-модули и логи
+исключены из Git. Не добавляйте их принудительно: в них могут быть пароли,
+боевые сигнатуры и другая чувствительная информация.
+
+## Требования
+
+- Linux vulnbox;
+- Docker Engine;
+- Docker Compose plugin (`docker compose version`);
+- свободный TCP-порт `10005` для панели;
+- свободные host-порты всех защищаемых сервисов.
+
+Все compose-проекты сервисов и этот proxy должны иметь доступ к одной внешней
+Docker-сети `ctf_network`.
+
+## Быстрый запуск
+
+### 1. Клонирование и локальные файлы
+
+```bash
+git clone https://github.com/Onchous/ProxyAttackDeffence.git
+cd ProxyAttackDeffence
+
+cp proxy/config/config.example.json proxy/config/config.json
+cp proxy/config/rules.example.json proxy/config/rules.json
+cp nginx/nginx.conf.example nginx/nginx.conf
+chmod 600 proxy/config/config.json proxy/config/rules.json
+```
+
+Панель пишет `rules.json` от непривилегированного пользователя контейнера.
+Если UID/GID пользователя vulnbox отличаются от `1000`, создайте локальный
+`.env`:
+
+```dotenv
+CTF_PROXY_UID=1000
+CTF_PROXY_GID=1000
+```
+
+Получить свои значения можно командами `id -u` и `id -g`. Файл `.env` уже
+исключён из Git.
+
+### 2. Создание общей сети
+
+```bash
+docker network inspect ctf_network >/dev/null 2>&1 || \
+  docker network create ctf_network
+```
+
+### 3. Настройка сервисов
+
+Заполните `proxy/config/config.json`, подключите игровые контейнеры к
+`ctf_network`, удалите у них публикацию host-портов и добавьте эти порты в
+секцию `nginx.ports` файла `docker-compose.yml`. Полный пример приведён ниже.
+
+### 4. Запуск
+
+Сначала поднимите игровые сервисы, чтобы их DNS-имена уже разрешались в общей
+сети, затем proxy:
+
+```bash
+docker compose up -d --build
+docker compose ps
+```
+
+Панель будет доступна по адресу:
+
+```text
+http://VULNBOX_IP:10005/
+```
+
+Используйте `global_config.ui.username` и `global_config.ui.password` из
+локального `config.json`.
+
+## Конфигурация `config.json`
+
+Минимальный пример для двух HTTP-сервисов находится в
+`proxy/config/config.example.json`:
 
 ```json
 {
-    "services": [
-        {
-            "name": "generic_service", 
-            "target_ip": "10.10.10.10", 
-            "target_port": 80,
-            "listen_port": 80
-        },
-        {
-            "name": "ssl_service",
-            "target_ip": "localhost",
-            "target_port": 443,
-            "listen_port": 500,
-            "http": true,
-            "ssl": {
-                "server_certificate": "server.pem",
-                "server_key": "server.pem",
-                "client_certificate": "client_crt.pem",
-                "client_key": "client_key.pem",
-                "ca_file": "ca_file.pem"
-            }
-        }
-    ],
-
-    "global_config": {
-        "keyword": "KEYWORD FOR PACKET ANALYZERS",
-        "verbose": false,
-        "nginx": {
-            "connect_timeout": 5,
-            "max_fails": 1,
-            "fail_timeout": 20
-        },
-        "dos": {
-            "enabled": true,
-            "duration": 60,
-            "interval": 2
-        },
-        "max_stored_messages": 10,
-        "max_message_size": 65535
+  "services": [
+    {
+      "name": "service_one",
+      "target_ip": "service-one",
+      "target_port": 5001,
+      "listen_port": 5001,
+      "listen_ip": "0.0.0.0",
+      "http": true
     }
+  ],
+  "global_config": {
+    "verbose": false,
+    "nginx": {
+      "connect_timeout": 5,
+      "max_fails": 1,
+      "fail_timeout": 20,
+      "fail_open": false
+    },
+    "dos": {
+      "enabled": false,
+      "duration": 60,
+      "interval": 2
+    },
+    "ui": {
+      "listen_host": "0.0.0.0",
+      "listen_port": 10005,
+      "username": "admin",
+      "password": "CHANGE_ME_TO_A_LONG_RANDOM_PASSWORD"
+    },
+    "max_stored_messages": 10,
+    "max_message_size": 65535
+  }
 }
 ```
-### Parameters
-In the `services` list, the following parameters can be set for each service:
 
-- **name**: name that will be used for logging and filter modules generation
-- **target_ip**: service IP/hostname
-- **target_port**: service port
-- **listen_port**: proxy port to listen on
-- **http**: *(optional)* must be set to `true` to enable HTTP parsing, default=```False```
-- **ssl**: *(optional, required for SSL services)* set SSL files for secure communication. Each file will be looked in the `proxy/config/certificates` folder:
-  - **server_certificate**: server certificate
-  - **server_key**: server key file
-  - **client_certificate**: *(optional)* for client authentication between proxy and service
-  - **client_key**: *(optional)* for client authentication between proxy and service
-  - **ca_file**: *(optional)* certificate authority for checking client authentication between client and proxy
+### Поля сервиса
 
-The `global_config` contains:
-- **keyword**: string to be sent as response to malicious packets, to facilitate packet inspections
-- **verbose**: verbose mode
-- **nginx**: failover configurations:
-    - **connect_timeout**: (*seconds*) timeout given to NGINX to declare the proxy as down when trying a connection 
-    - **fail_timeout**: (*seconds*) sets the time during which the specified number of unsuccessful attempts to communicate with the server should happen to consider the server unavailable and the period of time the server will be considered unavailable.
-    - **max_fails**: (*seconds*) sets the number of unsuccessful attempts to communicate with the server that should happen in the duration set by the `fail_timeout` parameter to consider the server unavailable.
-- **dos**: slow down attackers by keeping the socket alive:
-    - **enabled**: *(boolean)*
-    - **duration**: *(seconds)* time to wait before closing the socket
-    - **interval**: *(seconds)* time interval between packets to keep the socket alive
-- **max_stored_messages**: maximum number of stored messages in the `previous_messages` queue in the Stream objects
-- **max_message_size**: maximum message size after which the message will be truncated before being stored in the `previous_messages` queue in the Stream objects
+| Поле | Назначение |
+|---|---|
+| `name` | Уникальное имя. Используется в UI, логах, `rules.json` и имени каталога Python-модулей. После начала игры лучше не менять. |
+| `target_ip` | Docker DNS hostname/alias настоящего контейнера. Он должен разрешаться из `ctf_network`. |
+| `target_port` | Внутренний порт настоящего приложения в контейнере. |
+| `listen_port` | Порт, на котором слушают proxy и NGINX. Обычно равен публичному игровому порту. Должен быть уникален. |
+| `listen_ip` | Интерфейс proxy внутри контейнера. Для Docker рекомендуется `0.0.0.0`. Если поле отсутствует, исторический default — `::`. |
+| `http` | `true` для HTTP-парсинга и HTTP-ответа `404 Error`; `false` для произвольного TCP-протокола. |
+| `ssl` | Необязательная TLS-конфигурация, описана отдельно ниже. |
 
-## Usage
-Clone the repository:
+### Глобальные поля
+
+| Поле | Назначение |
+|---|---|
+| `verbose` | Подробный вывод proxy. Может содержать payload, поэтому в обычном режиме оставляйте `false`. |
+| `nginx.connect_timeout` | Сколько секунд NGINX ждёт соединения с proxy. |
+| `nginx.max_fails` | После скольких неудач upstream считается недоступным. |
+| `nginx.fail_timeout` | Окно подсчёта ошибок и время недоступности upstream. |
+| `nginx.fail_open` | `true`: при падении proxy NGINX отправляет трафик прямо в backend. `false`: bypass отсутствует. |
+| `dos.enabled` | После блокировки удерживать сокет открытым. По умолчанию и для предсказуемой эксплуатации рекомендуется `false`. |
+| `dos.duration` | Время удержания заблокированного сокета. |
+| `dos.interval` | Интервал отправки байтов при удержании сокета. |
+| `ui.listen_host` | Для доступа с другой машины vulnbox должен быть `0.0.0.0`. |
+| `ui.listen_port` | В этой версии строго `10005`; другое значение считается ошибкой конфигурации. |
+| `ui.username` | Логин HTTP Basic Auth. |
+| `ui.password` | Пароль HTTP Basic Auth. Используйте длинный случайный пароль. |
+| `max_stored_messages` | Число предыдущих сообщений TCP-соединения, доступных stateful Python-фильтрам. |
+| `max_message_size` | Максимальный объём сообщения, сохраняемый в очереди истории. |
+| `keyword` | Поле совместимости с исходным проектом. Управляемые UI-правила отвечают фиксированным `404 Error`. |
+
+### Fail-open или fail-closed
+
+При `fail_open: true` NGINX добавляет backend как `backup`. Это повышает
+доступность: если proxy упал, checker продолжит ходить в сервис. Цена — в этот
+момент все правила обходятся.
+
+При `fail_open: false` прямого upstream нет. Если proxy недоступен, сервис с
+наружного интерфейса тоже недоступен, зато firewall не обходится. Для правил,
+которые закрывают подтверждённый exploit, это более безопасный режим. Выбор
+нужно сделать осознанно до игры и проверить падением контейнера `proxy`.
+
+Изменение `config.json` требует пересоздания `proxy` и `nginx`; изменение
+правил через UI применяется автоматически.
+
+## Подключение контейнерного сервиса
+
+Предположим, приложение называется `app`, внутри слушает `5001`, использует
+свою БД в обычной compose-сети и должно иметь DNS alias `service-one` в общей
+сети firewall.
+
+Было:
+
+```yaml
+services:
+  app:
+    image: team/service-one:latest
+    ports:
+      - "5001:5001"
 ```
-git clone https://github.com/ByteLeMani/ctf_proxy
-cd ctf_proxy
-```
-Edit the docker-compose.yml file with the current port mapping. For example, if you want to listen on port 8080 and 9090, you need to set:
-```yml
-ports:
-  - 8080:8080
-  - 9090:9090
-```
 
-Edit the proxy configuration file at `proxy/config/config.json`.
+Должно стать:
 
-Run the container:
-```bash
-docker compose up --build -d
-```
+```yaml
+services:
+  app:
+    image: team/service-one:latest
+    expose:
+      - "5001"
+    networks:
+      default: {}
+      ctf_network:
+        aliases:
+          - service-one
 
-:warning: NGINX at boot requires all services to be up and running. It may cause restart loops until you start all containers. :warning:
-
-#### FOR A/D CONTAINERIZED SERVICES
-You may want to add this configuration to the services docker-compose.yml file and ***remove any address/port binding*** it may have, to take advantage of the docker network DNS.
-```yml
 networks:
-  default:
+  default: {}
+  ctf_network:
     name: ctf_network
     external: true
 ```
-This way, you can use the services' hostname directly in the `target_ip` parameters. Moreover, as the services are connected to the proxy network they are reachable inside it without exposing or changing any port, but not reachable from the outside.
 
-Note: the network must already exist, so the proxy should be run before the services.
+Важно:
 
-### Automatic script (CyberChallenge)
-All the above configuration can be done with the provided setup script. Either clone the repository, install ruamel.yaml and run the script or directly run
+1. `ports: "5001:5001"` удалён у настоящего приложения.
+2. `expose` документирует внутренний порт, но не публикует его на vulnbox.
+3. Сеть `default` сохранена, поэтому приложение продолжает видеть свою БД.
+4. Alias `service-one` в точности совпадает с `target_ip` в `config.json`.
+5. Контейнер подключён к внешней `ctf_network` вместе с proxy.
+
+Пересоздайте контейнер, иначе старое port binding останется:
+
+```bash
+docker compose up -d --force-recreate app
 ```
-pip install ruamel.yaml; curl -s https://raw.githubusercontent.com/ByteLeMani/ctf_proxy/main/setup_proxy.py > setup_proxy.py; python3 setup_proxy.py
+
+Проверьте, что приложение больше не владеет host-портом:
+
+```bash
+docker compose ps
+docker port APP_CONTAINER
 ```
-The script will work as long as it is called from inside ctf_proxy or besides all the services. In the latter case it will clone ctf_proxy before configuring it.
 
-You can manually provide paths for the services as arguments when you call the script. If you don't it will automatically scan cwd and look for services, asking for confirmation.
+`docker port` не должен показывать `0.0.0.0:5001` или `:::5001`.
+
+## Добавление нового сервиса
+
+Для каждого нового сервиса нужны **три согласованные настройки**.
+
+### 1. Запись в `proxy/config/config.json`
+
+```json
+{
+  "name": "gasoline",
+  "target_ip": "gasoline",
+  "target_port": 5010,
+  "listen_port": 5010,
+  "listen_ip": "0.0.0.0",
+  "http": true
+}
 ```
-python3 setup_proxy.py /path/to/service1 /path/to/service2 ...
+
+### 2. Порт NGINX в `docker-compose.yml`
+
+```yaml
+services:
+  nginx:
+    ports:
+      - "5001:5001"
+      - "5010:5010"
 ```
 
-## Modules
-These are the core filtering entities of the proxy. For each proxied service, a pair of modules is ***automatically generated*** inside the `proxy/filter_modules/<service_name>/` folder the first time you run the proxy. Modules execution will follow this flow: 
+Одной записи в `config.json` недостаточно: Docker публикует только порты,
+перечисленные у `nginx`. Один host-порт нельзя одновременно отдать NGINX и
+игровому контейнеру.
 
-![proxy](https://user-images.githubusercontent.com/93737876/222983045-c3a8237a-4b43-40e4-9dcb-302fd3642362.jpg)
+### 3. Docker network backend-контейнера
 
-Inside the modules you will find an `execute` method that receives a ***Stream object*** from the proxy and returns to the proxy whether the stream contains an attack or not. If an attack is found, the proxy will send to the attacker a custom string (```KEYWORD + " " + SERVICE NAME + " " + ATTACK NAME```) to easily find attacks in PCAP files if a packet analyzer is used in the system. At this point, the socket will be kept alive to interfere with attackers' scripts if the `dos` parameter is enabled, otherwise the socket will be closed.
+Уберите его `ports`, подключите к `ctf_network`, задайте alias, совпадающий с
+`target_ip`, и пересоздайте контейнер.
 
-:warning: Note that `dos` may not work properly if `ssl` is enabled :warning:
+После изменений:
 
-### Stream
-**Stream** is the interface for **TCPStream** and **HTTPStream** classes and contains the current and previous exchanged messages on the socket.
-
-#### TCPStream
-TCPStream is used in case of TCP only connections. The `previous_messages` queue contains the latest `max_stored_messages` messages that went through the socket before the current received message. The latter will be stored in the `current_message` variable and can be modified to alter the content of the message that will be sent from the proxy. Note that in this case you should return False inside the filter to not drop the connection.
-#### HTTPStream
-HTTPStream is used in case of HTTP connections. Two more variables are available: `previous_http_messages` and `current_http_message`. They are the parsed version of the correspective raw variables as `HttpMessage` objects. The actual values sent through the socket are the ones stored in `current_message`, which means you should edit this variable to alter the content of the message sent from the proxy.
-
-:warning: Watch out for `Content-Length` header in the raw HTTP message if you intend to modify it. :warning:
-
-### Update module
-To add a new filter, define a new function inside the class Module called as the name of the attack (or a custom one if you prefer) that accepts a Stream object as parameter and returns a boolean (True if attack found, False if not). You will find a filter example in `proxy/filter_modules/template.py`.
-
-Every module will be ***automatically reloaded on the fly*** by simply modifying it. If an exception is thrown during the import, the module will not be loaded and the previous version will be used instead. If an exception is thrown at runtime, the packet will simply flow through the proxy.
-
-### Database
-For stateful filters, you can build and use the local Mongo database. You can access the database inside the modules through the `DBManager` interface. You can find some examples in `proxy/filter_modules/example_functions.py`.
-
-## Logging
-A simple log file `proxy/log.txt` will count all the blocked packets for each service. If the file already exists at startup, the proxy will update the counts based on their initial value inside the file. Otherwise, the file will be created at startup.
-
-You can monitor the file by using:
+```bash
+docker compose up -d --build --force-recreate proxy nginx rules-ui
+docker compose ps
 ```
-watch cat log.txt
-```
-Any relevant information will be printed to stdout. Set `verbose` to `true` for more info.
 
-If you're using the Docker version, you can inspect the docker logs to access them: 
+В левой части UI сервис должен появиться автоматически. Зелёный статус
+`защищён` означает, что панель смогла установить соединение с backend, proxy и
+NGINX. Красный `маршрут не готов` означает, что хотя бы одно звено недоступно.
+
+## Web UI и управляемые правила
+
+Откройте `http://VULNBOX_IP:10005`, пройдите Basic Auth и выберите сервис
+слева. В поле правила вводится **обычная строка, не регулярное выражение**.
+
+Если добавить `login` для сервиса `gasoline`, заблокируется любой входящий
+HTTP request этого сервиса, в котором `login` встречается в request line, URL,
+headers, cookies или body. Регистр не учитывается. Правило `../` также найдёт:
+
+- `../`;
+- `%2e%2e%2f`;
+- `%252e%252e%252f`;
+- варианты до четырёх уровней URL-encoding.
+
+При совпадении:
+
+- request не отправляется в приложение;
+- соединение с backend закрывается;
+- для HTTP клиент получает валидный ответ со статусом `404` и body
+  `404 Error`;
+- для TCP клиент получает строку `404 Error`;
+- событие и идентификатор правила появляются в stdout proxy;
+- счётчик блокировок сервиса увеличивается.
+
+Правила можно временно выключать и удалять. Запись `rules.json` атомарная;
+proxy следит за изменением файла и подхватывает новый набор без restart.
+Повреждённый/частично записанный файл не заменяет последний корректный набор.
+
+### Формат `rules.json`
+
+```json
+{
+  "version": 1,
+  "services": {
+    "service_one": [
+      {
+        "id": "example-path-traversal",
+        "pattern": "../",
+        "enabled": true
+      }
+    ]
+  }
+}
 ```
-docker logs --follow proxy
+
+Обычно файл редактировать вручную не нужно. Имя в `services` обязано точно
+совпадать с `name` из `config.json`.
+
+### API и healthcheck
+
+```bash
+# Не требует авторизации; используется Docker healthcheck.
+curl -fsS http://127.0.0.1:10005/healthz
+
+# Требует тех же UI credentials. Не оставляйте пароль в shell history.
+curl -u USERNAME http://127.0.0.1:10005/api/state
 ```
-## Credits
-Written by:
+
+`/api/state` возвращает список сервисов, readiness каждого звена и активный
+набор правил. Изменяющие операции выполняются UI с CSRF-защитой; публичного API
+записи правил нет.
+
+## Безопасность панели
+
+Панель намеренно слушает `0.0.0.0:10005`, чтобы оператор мог открыть её с
+ноутбука. Basic Auth без HTTPS **не шифрует** пароль. На vulnbox необходимо как
+минимум ограничить порт management IP/VPN правилами host firewall. Пример UFW:
+
+```bash
+sudo ufw allow from MANAGEMENT_IP to any port 10005 proto tcp
+sudo ufw deny 10005/tcp
+```
+
+Проверьте порядок и политику своего firewall перед применением: сетевые правила
+на vulnbox зависят от регламента игры. Для недоверенной сети поставьте перед UI
+TLS reverse proxy или SSH tunnel и не публикуйте `10005` наружу.
+
+Пароль должен быть уникальным и случайным. После утечки замените его в
+`config.json` и пересоздайте `rules-ui`:
+
+```bash
+docker compose up -d --force-recreate rules-ui
+```
+
+## Python-фильтры
+
+UI-правила удобны для срочных литеральных сигнатур. Для контекстных проверок
+сохраняются исходные Python-модули проекта. При первом старте для каждого
+`name` создаются:
+
+```text
+proxy/filter_modules/SERVICE/SERVICE_in.py
+proxy/filter_modules/SERVICE/SERVICE_out.py
+```
+
+- `_in.py` обрабатывает трафик клиента к сервису;
+- `_out.py` обрабатывает ответы сервиса;
+- `stream.current_message` содержит реальные raw bytes;
+- `previous_messages` содержит предыдущие сообщения этого TCP-соединения;
+- при `http: true` доступны `current_http_message` и
+  `previous_http_messages`.
+
+Функция фильтра возвращает `True`, чтобы заблокировать сообщение, и `False`,
+чтобы пропустить. Если меняется `stream.current_message`, нужно вернуть
+`False`, иначе изменённое сообщение не будет отправлено.
+
+Модули автоматически перезагружаются при изменении. Ошибка импорта сохраняет
+предыдущую версию. Исключение во время выполнения работает fail-open: traceback
+пишется в log, а пакет проходит. Поэтому каждый фильтр необходимо проверить на
+реальном checker flow и на точном exploit payload.
+
+Сначала применяются управляемые UI-правила входящего трафика, затем `_in.py`.
+Ответы обрабатывает `_out.py`.
+
+## TLS
+
+TLS-файлы размещаются локально в `proxy/config/certificates/` и не должны
+попадать в Git:
+
+```json
+{
+  "name": "https_service",
+  "target_ip": "https-service",
+  "target_port": 443,
+  "listen_port": 443,
+  "listen_ip": "0.0.0.0",
+  "http": true,
+  "ssl": {
+    "server_certificate": "server.crt",
+    "server_key": "server.key",
+    "client_certificate": "client.crt",
+    "client_key": "client.key",
+    "ca_file": "client-ca.crt"
+  }
+}
+```
+
+`server_certificate` и `server_key` нужны для TLS между клиентом и proxy.
+`client_certificate`/`client_key` необязательны и используются при соединении
+proxy с backend. `ca_file` включает проверку клиентского сертификата на внешней
+стороне. После настройки проверьте SNI, checker и сертификат end-to-end.
+
+## Интерфейсы и порты
+
+| Назначение | Где слушает | Кто должен владеть |
+|---|---|---|
+| UI | `0.0.0.0:10005` на vulnbox | `ctf_proxy_rules_ui` |
+| Публичный порт сервиса | `0.0.0.0:listen_port` на vulnbox | только `nginx` |
+| Фильтрующий порт | `listen_ip:listen_port` внутри `ctf_network` | `proxy` |
+| Backend | `target_ip:target_port` внутри Docker networks | игровой контейнер, без host binding |
+
+Проверка владельца портов:
+
+```bash
+sudo ss -ltnp | grep -E ':(10005|5001|5010)\b'
+docker compose ps
+```
+
+Проверка подключения контейнера к сети:
+
+```bash
+docker network inspect ctf_network
+```
+
+Не публикуйте вывод `docker inspect` целиком в общий чат: environment может
+содержать секреты.
+
+## Проверка после настройки
+
+Выполните минимальный smoke test для каждого сервиса.
+
+1. Без правила обычный запрос проходит и checker-visible поведение сохраняется.
+2. Добавьте тестовую строку через UI.
+3. Запрос со строкой получает именно `404 Error`.
+4. Тот же запрос напрямую к backend с хоста невозможен, потому что host-port
+   приложения удалён.
+5. Выключите правило и убедитесь, что нормальное поведение восстановилось.
+
+Пример:
+
+```bash
+curl -i --max-time 5 http://127.0.0.1:5010/
+curl -i --max-time 5 http://127.0.0.1:5010/login
+```
+
+При активном правиле `login` второй ответ должен начинаться с:
+
+```text
+HTTP/1.1 404 Error
+```
+
+и заканчиваться body `404 Error`, а не ответом настоящего приложения.
+
+## Логи и диагностика
+
+```bash
+docker compose ps
+docker compose logs --since=10m --tail=300 proxy
+docker compose logs --since=10m --tail=200 nginx
+docker compose logs --since=10m --tail=200 rules-ui
+watch -n 2 cat proxy/log.txt
+```
+
+Не включайте `verbose: true` надолго на боевом vulnbox: raw payload может
+содержать flags, cookies и tokens.
+
+### Правило добавлено, но виден настоящий ответ приложения
+
+Почти всегда трафик обходит proxy. Проверьте:
+
+- нет ли `ports:` у backend-контейнера;
+- пересоздан ли backend после удаления `ports`;
+- опубликован ли нужный порт у `nginx`;
+- не владеет ли порт старый контейнер или процесс;
+- подключены ли backend, proxy и nginx к одной `ctf_network`;
+- совпадает ли alias backend с `target_ip`;
+- не включился ли осознанный `fail_open` после недоступности proxy.
+
+### В UI `маршрут не готов`
+
+Статус требует доступности всех трёх проверок: `target`, `proxy` и `nginx`.
+Откройте `/api/state`, определите красное звено и смотрите log соответствующего
+контейнера.
+
+### NGINX пишет `host not found in upstream`
+
+`target_ip` не разрешается в `ctf_network`. Запустите backend раньше proxy,
+проверьте alias и затем пересоздайте `proxy`/`nginx`.
+
+### `port is already allocated`
+
+Host-порт уже опубликован другим контейнером. Найдите владельца через
+`docker ps --format 'table {{.Names}}\t{{.Ports}}'`, уберите конфликтующий
+binding и пересоздайте контейнеры. Не меняйте игровой порт только ради обхода
+конфликта — checker продолжит обращаться к исходному порту.
+
+### UI отвечает `401 Authentication required`
+
+Проверьте `global_config.ui.username/password` в том `config.json`, который
+смонтирован в контейнер, затем пересоздайте `rules-ui`. Браузер может кешировать
+Basic Auth; для проверки используйте приватное окно или `curl -u USERNAME`.
+
+### Что требует restart
+
+- правило из UI: restart не нужен;
+- Python-модуль: hot reload, restart обычно не нужен;
+- `config.json`, UI credentials, список сервисов: пересоздать контейнеры;
+- NGINX port mapping: пересоздать `nginx`;
+- Docker network/alias backend: пересоздать backend.
+
+## Обновление
+
+Перед обновлением сохраните только локальные секретные файлы и собственные
+runtime-фильтры, затем:
+
+```bash
+git pull --ff-only
+docker compose build --pull
+docker compose up -d --force-recreate
+```
+
+Поскольку `config.json` и `rules.json` не отслеживаются Git, обычный pull их не
+перезаписывает. Перед игрой всё равно сделайте локальную резервную копию.
+
+## Тесты разработчика
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=proxy \
+  python3 -B -m unittest discover -s proxy/tests -v
+
+python3 -m json.tool proxy/config/config.example.json >/dev/null
+python3 -m json.tool proxy/config/rules.example.json >/dev/null
+docker compose config >/dev/null
+```
+
+Тесты покрывают literal/case-insensitive matching, URL-decoding, поиск в
+headers/body, разделение правил по сервисам, reload, операции UI repository и
+валидный HTTP 404.
+
+`setup_proxy.py` из исходного проекта сохранён для совместимости и может
+автоматически менять несколько compose-файлов. На боевом vulnbox безопаснее
+сначала применить описанную выше ручную схему, проверить diff каждого сервиса и
+только потом пересоздавать контейнеры.
+
+## Лицензия и авторы
+
+Проект распространяется по [GNU Affero General Public License v3](LICENSE).
+
+Основа — [ByteLeMani/ctf_proxy](https://github.com/ByteLeMani/ctf_proxy), авторы
+оригинального проекта:
+
 - [fcirillo00](https://github.com/fcirillo00)
 - [AleDecre](https://github.com/AleDecre)
 - [oruamdalo](https://github.com/oruamdalo)
 
-This tool is inspired by and partially based on the TCP proxy logic of [tcpproxy.py](https://github.com/ickerwx/tcpproxy/blob/master/tcpproxy.py).
+Исходный проект вдохновлён
+[tcpproxy.py](https://github.com/ickerwx/tcpproxy/blob/master/tcpproxy.py).

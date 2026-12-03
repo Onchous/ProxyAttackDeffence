@@ -89,14 +89,28 @@ def filter_packet(data, filter_module):
     return None
 
 
-def block_packet(local_socket: socket.socket, socket_family, remote_socket, block_answer: str, dos: dict = None):
+def http_404_response() -> bytes:
+    body = b"404 Error"
+    return (
+        b"HTTP/1.1 404 Error\r\n"
+        b"Content-Type: text/plain; charset=utf-8\r\n"
+        b"Cache-Control: no-store\r\n"
+        b"Connection: close\r\n"
+        + f"Content-Length: {len(body)}\r\n".encode()
+        + b"\r\n"
+        + body
+    )
+
+
+def block_packet(local_socket: socket.socket, socket_family, remote_socket, block_answer, dos: dict = None):
     remote_socket.close()
     if isinstance(local_socket, ssl.SSLSocket):
         local_socket = socket.fromfd(
             local_socket.detach(), socket_family, socket.SOCK_STREAM)
 
-    local_socket.send(block_answer.encode())
-    if dos.get("enabled"):
+    payload = block_answer.encode() if isinstance(block_answer, str) else block_answer
+    local_socket.sendall(payload)
+    if dos and dos.get("enabled"):
         start = time.time()
         try:
             while time.time() - start < dos["duration"]:

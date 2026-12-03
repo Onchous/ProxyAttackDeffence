@@ -13,6 +13,7 @@ import src.constants as constants
 import os
 import src.utils as utils
 import src.ssl_utils as ssl_utils
+from src.rule_store import RuleStore
 
 def get_address_family(host):
     try:
@@ -24,9 +25,10 @@ def get_address_family(host):
 
 def service_function(service: Service, global_config, count):
     in_module, out_module = import_modules(service.name, False)
+    managed_rules = RuleStore(constants.RULES_PATH)
 
     # this event handler will reload modules on changes
-    watchdog_handler = ModuleWatchdog(regexes=[f".*{service.name}.*\.py"], in_module=in_module,
+    watchdog_handler = ModuleWatchdog(regexes=[rf".*{service.name}.*\.py"], in_module=in_module,
                                     out_module=out_module, name=service.name)
     observer = Observer()
     observer.schedule(watchdog_handler, path=os.path.join(constants.MODULES_PATH, service.name), recursive=False)
@@ -51,7 +53,7 @@ def service_function(service: Service, global_config, count):
             proxy_thread = threading.Thread(target=connection_thread,
                                             args=(
                                                 in_socket, service, global_config,
-                                                watchdog_handler, count
+                                                watchdog_handler, count, managed_rules
                                             ))
             utils.vprint("Starting proxy thread " +
                          proxy_thread.name, global_config["verbose"])
@@ -64,7 +66,7 @@ def service_function(service: Service, global_config, count):
         sys.exit(0)
 
 
-def connection_thread(local_socket: socket.socket, service: Service, global_config: dict, watchdog_handler, count):
+def connection_thread(local_socket: socket.socket, service: Service, global_config: dict, watchdog_handler, count, managed_rules):
     """This method is executed in a thread. It will relay data between the local
     host and the remote host, while letting modules work on the data before
     passing it on."""
@@ -154,7 +156,16 @@ def connection_thread(local_socket: socket.socket, service: Service, global_conf
                     break
 
                 utils.vprint(b'> > > in\n' + stream.current_message, global_config["verbose"])
-                attack = utils.filter_packet(stream, watchdog_handler.in_module)
+                matched_rule = managed_rules.match(service.name, stream.current_message)
+                if matched_rule is not None:
+                    safe_rule_id = "".join(
+                        character
+                        for character in matched_rule.id
+                        if character.isalnum() or character in "-_"
+                    )[:64]
+                    attack = "ui_rule_" + (safe_rule_id or "matched")
+                else:
+                    attack = utils.filter_packet(stream, watchdog_handler.in_module)
                 if not attack:
                     remote_socket.send(stream.current_message)
             else:
@@ -173,8 +184,12 @@ def connection_thread(local_socket: socket.socket, service: Service, global_conf
 
             if attack:
                 utils.vprint(f"Connection {peer[0]},{peer[1]} BLOCKED", global_config["verbose"])
+                print(f"{time.strftime('%Y%m%d-%H%M%S')} {service.name} BLOCKED {attack}")
                 count.value += 1
-                block_answer = global_config["keyword"] + " " + service.name + " " + attack
+                if service.http:
+                    block_answer = utils.http_404_response()
+                else:
+                    block_answer = "404 Error"
                 utils.block_packet(local_socket, get_address_family(service.listen_ip), remote_socket, block_answer, global_config.get("dos", None))
                 connection_open = False
                 break
